@@ -11,3 +11,6 @@
 
 .DS_Store
 Thumbs.db
+
+# Pi / Orca task metadata (machine-local)
+.pi/

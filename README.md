@@ -1,257 +1,194 @@
-# CC Balance Overlay
+# CC Balance Overlay (quota CLI)
 
 <p align="center">
-  <strong>Keep your Claude and Codex relay balance visible beside the Windows 11 tray.</strong>
+  <strong>One-shot CLI that prints the remaining quota of every CC Switch provider as JSON.</strong>
 </p>
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="https://github.com/wgd-12138/cc-balance-overlay/releases/latest">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#usage-guide">Usage guide</a>
+  <a href="#output-schema">Output schema</a>
 </p>
 
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white">
-  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
-  <img alt="CC Switch" src="https://img.shields.io/badge/CC%20Switch-supported-4B7BEC">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-<p align="center">
-  <code>C $17.7</code><br>
-  <code>X $88.0</code>
-</p>
+`cc-balance-overlay` runs once, queries the quota of all supported providers
+configured in [CC Switch](https://github.com/farion1231/cc-switch), prints a
+single JSON document on stdout and exits. There is no window, tray icon,
+background refresh, update check or message loop.
 
-CC Balance Overlay is a tiny native Windows utility for people who use Claude, Codex, CC Switch, and relay providers every day. It follows the active CC Switch providers and renders a compact two-line balance overlay next to the system tray, so you can see your remaining balance without opening a browser, terminal, or provider dashboard.
+It is built to be the quota source for agent runtimes that route requests
+between models dynamically: run it, parse the JSON, pick a provider whose
+window still has budget.
 
-## Why
+Supported providers:
 
-When you switch between multiple relay providers, balance information is usually hidden in web consoles or provider panels. You often notice the problem only after a request fails.
+| CC Switch `app_type` | `kind` | Quota source |
+| --- | --- | --- |
+| `codex` (ChatGPT / OAuth login) | `chatgpt` | `chatgpt.com/backend-api/wham/usage` |
+| `codex` (API key) | `api_key` | the provider's `usage_script` (`/v1/usage`) |
+| `codex` / `pi` (Zhipu GLM coding plan) | `zhipu` | `open.bigmodel.cn` / `api.z.ai` quota endpoint |
+| `codex` / `pi` (MiniMax coding plan) | `minimax` | `api.minimaxi.com` coding-plan endpoint |
+| `agy` (Antigravity) | `antigravity` | the local `agy` CLI |
 
-CC Balance Overlay turns that hidden state into something glanceable. It is intentionally small: no dashboard, no account system, no cloud service, just the current Claude and Codex balances where you already look.
+Other CC Switch app types (`claude`, `gemini`, ...) are skipped.
 
-## Features
-
-- **Follows CC Switch automatically**: reads the currently selected Claude and Codex providers.
-- **Live balance display**: refreshes periodically and keeps the last successful value as fallback.
-- **Taskbar-side overlay**: compact two-line text beside the Windows tray area.
-- **Clock-like layout**: low-distraction presentation inspired by the native Windows time/date block.
-- **Provider tooltip**: hover to see the current Claude and Codex provider names.
-- **Right-click settings**: font size, text color, Claude prefix, Codex prefix, startup toggle, and quit.
-- **Fullscreen auto-hide**: hides while a foreground movie or game covers the monitor, then restores after fullscreen exits.
-- **Startup update check**: checks the latest GitHub Release on launch and stays silent when there is no update.
-- **Local-first**: settings stay on your machine.
-- **Native Rust + Win32**: lightweight app with no console window on launch.
-
-## Quick Start
-
-1. Install and configure CC Switch.
-2. Make sure your Claude and Codex providers in CC Switch include usable `usage_script` balance metadata.
-3. Download `cc-balance-overlay-v1.0.1-windows-x64.zip` from the [latest release](https://github.com/wgd-12138/cc-balance-overlay/releases/latest).
-4. Extract the zip to a stable folder, for example `C:\Tools\cc-balance-overlay`.
-5. Run `cc-balance-overlay.exe`.
-6. Look near the Windows tray area. You should see two compact balance lines:
-
-```text
-C $17.7
-X $88.0
-```
-
-The default prefixes are:
-
-- `C`: Claude
-- `X`: Codex
-
-You can change both prefixes from the right-click settings panel.
-
-## Usage Guide
-
-### Read The Overlay
-
-The overlay shows one line per app:
-
-```text
-C $17.7
-X $88.0
-```
-
-If a balance cannot be loaded yet, the app shows `--` for that line and keeps running. When a previous successful value exists, it can keep displaying the last known value while the next refresh is pending.
-
-### Hover For Provider Names
-
-Move your mouse over the overlay to see which CC Switch providers are currently active for Claude and Codex. This is useful when you switch providers often and want to confirm which relay is being charged.
-
-### Fullscreen Movies And Games
-
-When another foreground window covers the whole monitor, the overlay hides itself and closes any open hover/settings popup. It restores automatically after you leave fullscreen.
-
-### Open Settings
-
-Right-click the overlay to open the settings panel.
-
-Available settings:
-
-- **Font size**: adjust the overlay text size.
-- **Text color**: choose a custom display color.
-- **Claude prefix**: customize the label used for Claude.
-- **Codex prefix**: customize the label used for Codex.
-- **Start with Windows**: enable or disable startup at login.
-- **Quit**: close the app.
-
-Most changes apply immediately.
-
-### Switch Providers
-
-Change the active Claude or Codex provider in CC Switch as usual. CC Balance Overlay reads CC Switch state and follows the currently selected providers, so you do not need to configure provider names manually in this app.
-
-### Start With Windows
-
-Right-click the overlay and enable **Start with Windows**. The app writes a normal current-user startup entry and can be disabled from the same settings panel.
-
-Keep the executable in the same folder after enabling startup. If you move the app, open the settings panel, turn **Start with Windows** off, then turn it on again so Windows stores the new path.
-
-### Update Behavior
-
-On startup, the app checks the latest GitHub Release in the background.
-
-- If there is no newer version, nothing is shown.
-- If a newer version exists, a small prompt appears.
-- Choose **Automatic update** to save that preference. Future versions will be downloaded and applied silently.
-- Choose **Do not remind me again** to stop checking for updates and disable automatic updates.
-
-You can reset this behavior by editing `%APPDATA%\cc-balance-overlay\settings.toml` and setting `update_policy = "prompt"`.
-
-### Exit The App
-
-Right-click the overlay and choose **Quit**.
-
-## Build From Source
+## Quick start
 
 Requirements:
 
-- Windows 11
-- Rust stable
-- A working Windows Rust toolchain: MSVC or GNU MinGW-w64
-- A configured CC Switch installation
+- CC Switch installed and configured (`~/.cc-switch/cc-switch.db`)
+- For Antigravity quota: the `agy` CLI installed and logged in
+- To build: a stable Rust toolchain and a C toolchain (MSVC Build Tools or
+  MinGW-w64) for the bundled SQLite
 
 ```powershell
-git clone https://github.com/wgd-12138/cc-balance-overlay.git
-cd cc-balance-overlay
 cargo test
 cargo build --release
-.\target\release\cc-balance-overlay.exe
+.\target\release\cc-balance-overlay.exe --pretty
 ```
 
-For GNU toolchain users:
+Copy `target\release\cc-balance-overlay.exe` wherever you want to call it
+from. The binary has no runtime dependencies besides the Windows system
+libraries and reads only the files listed under [How it works](#how-it-works).
 
-```powershell
-rustup toolchain install stable-x86_64-pc-windows-gnu
-cargo +stable-x86_64-pc-windows-gnu test --lib
-cargo +stable-x86_64-pc-windows-gnu build --release
-.\target\release\cc-balance-overlay.exe
-```
-
-## Configuration
-
-User settings are stored at:
+## Usage
 
 ```text
-%APPDATA%\cc-balance-overlay\settings.toml
+cc-balance-overlay [--json | --pretty] [--provider <id>] [--timeout <secs>]
 ```
 
-Example:
+| Option | Description |
+| --- | --- |
+| `--json` | compact JSON output (default) |
+| `--pretty` | indented JSON output |
+| `--provider <id>` | only query the provider with this CC Switch id (an exact provider name also works) |
+| `--timeout <secs>` | per-provider timeout in seconds (default `20`) |
+| `-h`, `--help` | show help |
+| `-V`, `--version` | show the version |
 
-```toml
-font_size = 13
-color = "#FFFFFF"
-claude_prefix = "C"
-codex_prefix = "X"
-update_policy = "prompt"
+All diagnostics go to stderr; stdout carries exactly one JSON document.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | at least one provider query succeeded (failed providers are listed with `"valid": false`) |
+| `1` | no provider query succeeded (the report is still printed) |
+| `2` | the CC Switch directory or database could not be read |
+| `3` | invalid arguments |
+
+## Output schema
+
+```json
+{
+  "schema_version": 1,
+  "fetched_at": "2026-01-15T12:00:00Z",
+  "providers": [
+    {
+      "id": "<cc-switch providers.id>",
+      "app": "codex",
+      "name": "<providers.name>",
+      "kind": "chatgpt",
+      "subscription": "openai",
+      "current": true,
+      "valid": true,
+      "message": null,
+      "windows": {
+        "five_hour": { "remaining_percent": 73.4, "reset_at": "2026-01-15T17:00:00Z" },
+        "weekly":   { "remaining_percent": 87.1, "reset_at": "2026-01-22T12:00:00Z" }
+      }
+    },
+    {
+      "id": "provider-b",
+      "app": "agy",
+      "name": "Antigravity",
+      "kind": "antigravity",
+      "subscription": "google",
+      "current": true,
+      "valid": true,
+      "message": null,
+      "windows": {
+        "five_hour": null,
+        "weekly": { "remaining_percent": 100.0, "reset_at": "2026-01-26T05:52:53Z" }
+      }
+    }
+  ]
+}
 ```
 
-Most users should use the right-click settings panel instead of editing this file manually.
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `1`; bumped on incompatible changes |
+| `fetched_at` | RFC 3339, UTC, when the report was produced |
+| `providers[]` | one entry per enumerated provider, in CC Switch order (`app_type`, `sort_index`, `name`) |
+| `id`, `name` | copied from the CC Switch `providers` table |
+| `app` | `codex`, `agy` or `pi` |
+| `kind` | `chatgpt`, `api_key`, `antigravity`, `zhipu`, `minimax` or `unknown` |
+| `subscription` | `openai`, `google`, `zhipu`, `minimax` or `unknown` |
+| `current` | CC Switch `providers.is_current` |
+| `valid` | `true` when a quota was read; `false` when the provider was skipped or the query failed |
+| `message` | `null` on success; otherwise why the provider is not `valid` |
+| `windows.five_hour`, `windows.weekly` | `null` when the provider does not report that window |
+| `remaining_percent` | remaining share of the window, `0`–`100`, rounded to two decimals |
+| `reset_at` | RFC 3339 reset time; an empty string when the provider did not report one |
 
-## How It Works
+Notes:
 
-CC Balance Overlay reads local CC Switch state in read-only mode:
+- A missing window is `null`, never `0`.
+- API-key relays that only report a monetary balance have no windows; their
+  balance is summarised in `message` (for example `balance: 12.5 USD (no
+  rate-limit windows)`) while `valid` stays `true`.
+- Antigravity rows that are not the currently logged-in account are reported
+  with `valid: false` and the message `agy 只能查当前登录账号`, because the
+  `agy` CLI can only report the account it is logged in with.
+- `name` is whatever the user typed into CC Switch; treat it as display text.
 
-- `~\.cc-switch\settings.json`
-- `~\.cc-switch\cc-switch.db`
+## How it works
 
-It uses:
+The tool only reads:
 
-- `currentProviderClaude`
-- `currentProviderCodex`
-- `usage_script` metadata from the provider table
+- `~/.cc-switch/cc-switch.db` — opened read-only (`providers` table:
+  `app_type`, `name`, `meta`, `settings_config`, `is_current`, `sort_index`)
+- `~/.codex/auth.json` — read-only fallback for the ChatGPT OAuth token when
+  a Codex provider's `settings_config` carries no tokens
+- The `agy` CLI — `agy --print /usage --output-format json`; no Google
+  endpoint or credential store is contacted directly
 
-Then it calls the configured provider balance endpoint and renders the result as a compact taskbar-side overlay.
+Provider classification:
 
-For fullscreen behavior, the app checks the foreground window position with Win32 APIs and hides the overlay when that window covers its monitor.
+- `codex` with `settings_config.auth_mode == "chatgpt"` or
+  `meta.providerType == "codex_oauth"` → `chatgpt`
+- `meta.usage_script.templateType == "token_plan"` with
+  `codingPlanProvider` `zhipu` / `minimax` → `zhipu` / `minimax`
+- `pi` providers without a usage script are recognised by the host of their
+  `baseUrl` (`bigmodel.cn`, `z.ai` → `zhipu`; `minimaxi.com`, `minimax.io` →
+  `minimax`)
+- any other `codex` provider → `api_key`; `agy` → `antigravity`; the rest →
+  `unknown`
 
-## Search Notes
+The `enabled` flag of a CC Switch `usage_script` is ignored: CC Switch only
+uses it to decide whether *it* polls the endpoint in the background, while
+this tool is invoked on purpose.
 
-- `skills.sh`: no directly reusable Windows taskbar/tray overlay recipe was found for this project.
-- GitHub / Win32 references: existing examples commonly detect fullscreen by comparing the foreground window rectangle with the monitor rectangle. This project follows that simple mechanism with `GetForegroundWindow`, `GetWindowRect`, `MonitorFromWindow`, and `GetMonitorInfoW`.
+Nothing is written to CC Switch, Codex, Antigravity or any credential
+store, and no token, API key or `settings_config` content is ever printed.
 
 ## Troubleshooting
 
-### The Overlay Shows `--`
-
-Check that:
-
-- CC Switch is installed and has selected Claude / Codex providers.
-- The selected provider has enabled `usage_script` metadata.
-- The provider balance endpoint is reachable.
-- Your provider key or token is still valid.
-
-### The Balance Looks Wrong
-
-Different relay providers may expose different balance response shapes. Please open an issue with the provider type and a redacted response example. Do not include real keys or tokens.
-
-### Windows Blocks The App
-
-The project is open source but the executable is not code-signed yet. Windows SmartScreen may warn on first launch. You can build from source if you prefer.
-
-### I Cannot See The Overlay
-
-Try right-clicking near the tray area, checking whether the app process is running, and restarting the app. Multi-monitor, DPI, and unusual taskbar layouts may need additional compatibility work.
-
-## Privacy & Security
-
-- This project does not operate a relay, proxy, or cloud service.
-- It does not upload your keys, provider details, or balances to any third-party server.
-- Balance requests go only to the endpoint configured in your CC Switch provider metadata.
-- CC Switch data and CC Balance Overlay settings remain local.
-- Avoid posting secret-bearing `settings.json`, database files, or logs in public issues.
-
-## Limitations
-
-- Currently focused on Windows 11.
-- Requires CC Switch providers with usable `usage_script` balance metadata.
-- Provider balance APIs may differ and may need adapter updates.
-- More real-device testing is needed for multi-monitor, DPI, and taskbar-position edge cases.
-
-## Roadmap
-
-- Add real taskbar screenshots and a demo GIF
-- Provide an installer
-- Improve multi-monitor, DPI, and taskbar-position handling
-- Add more provider balance adapter rules
-- Improve text rendering fidelity against the native Windows clock
-- Add auto-update or version checking
-
-## Contributing
-
-Issues and pull requests are welcome, especially for:
-
-- New provider balance adapters
-- Windows taskbar, DPI, and multi-monitor compatibility reports
-- UI comparison screenshots
-- Packaging and release improvements
-- Documentation polish
-
-If this tiny tool saves you from one failed request at the worst possible moment, consider giving it a star so more Claude, Codex, and CC Switch users can find it.
+- Exit code `2`: CC Switch is not installed for this user, or the database
+  cannot be opened. Check `~/.cc-switch/cc-switch.db`.
+- `"valid": false` with `"agy CLI not found"`: install the `agy` CLI or
+  ignore the entry.
+- `"valid": false` with `"no usage_script configured for this provider"`:
+  the relay has no balance script in CC Switch, so there is nothing to query.
+- `"valid": false` with `"no ChatGPT login token available for this provider"`:
+  the Codex provider is marked as a ChatGPT login but neither its
+  `settings_config` nor `~/.codex/auth.json` holds an OAuth token.
+- `"valid": false` with `timed out`: raise `--timeout` or check the network.
 
 ## License
 
