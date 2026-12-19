@@ -17,7 +17,8 @@ use serde::Serialize;
 use cc_balance_overlay::antigravity::{self, AgUsage};
 use cc_balance_overlay::ccswitch::{self, ProviderKind, ProviderRecord};
 use cc_balance_overlay::usage::{
-    self, BalanceSnapshot, ChatGptSubscriptionRequest, TokenPlanRequest, UsageScript,
+    self, resolve_subscription, BalanceSnapshot, ChatGptSubscriptionRequest, DeclaredSubscription,
+    Subscription, TokenPlanRequest, UsageScript,
 };
 
 /// `schema_version` of the JSON report. Bump on incompatible changes.
@@ -324,15 +325,44 @@ fn execute_query(plan: QueryPlan, timeout: Duration) -> Result<QueryOutcome, Str
 
 /// Query one provider and shape the result for the report. Never fails:
 /// every error becomes `valid: false` plus a `message`.
+///
+/// `subscription` is resolved last from three inputs (see
+/// [`usage::resolve_subscription`]): what the endpoint said, what the user
+/// declared in `usage_script.extra.subscription`, and what the kind alone
+/// implies. Antigravity has no endpoint that reveals the plan (`agy`'s only
+/// structured command, `/usage`, reports windows; `/account`, `/plan`,
+/// `/status` are not commands and would be sent to the model), so it stays
+/// unknown unless declared.
 fn query_provider(provider: &ProviderRecord, timeout: Duration) -> ProviderQuota {
     let kind = provider.classify();
     let now = Utc::now();
+    let declared = provider
+        .usage_script()
+        .and_then(|script| DeclaredSubscription::from_extra(&script.extra));
     let mut quota = ProviderQuota::base(provider, kind);
     let outcome = plan_query(provider).and_then(|plan| execute_query(plan, timeout));
-    match outcome {
-        Ok(QueryOutcome::Snapshot(snapshot)) => quota.apply_snapshot(&snapshot, now),
-        Ok(QueryOutcome::Antigravity(usage)) => quota.apply_antigravity(&usage),
-        Err(message) => quota.set_invalid(message),
+    let vendor_api = match outcome {
+        Ok(QueryOutcome::Snapshot(snapshot)) => {
+            quota.apply_snapshot(&snapshot, now);
+            snapshot.subscription
+        }
+        Ok(QueryOutcome::Antigravity(usage)) => {
+            quota.apply_antigravity(&usage);
+            Subscription::UNKNOWN
+        }
+        Err(message) => {
+            quota.set_invalid(message);
+            Subscription::UNKNOWN
+        }
+    };
+    let (subscription, note) = resolve_subscription(
+        &kind.default_subscription(),
+        &vendor_api,
+        declared.as_ref(),
+    );
+    quota.subscription = subscription;
+    if let Some(note) = note {
+        quota.push_note(note);
     }
     quota
 }
@@ -362,12 +392,16 @@ struct ProviderQuota {
     app: String,
     name: String,
     kind: String,
-    subscription: String,
+    /// Vendor family plus subscription facts, as
+    /// `{"label": "openai", "active": true, "tier": "plus", "source": "vendor-api"}`.
+    /// `label` is the string this field carried before it became an object.
+    subscription: Subscription,
     current: bool,
     valid: bool,
     /// `null` on success; otherwise why the provider could not be queried.
     /// API-key relays that report a monetary balance carry a short note
-    /// here because they have no rate-limit windows.
+    /// here because they have no rate-limit windows. A declared tier that
+    /// contradicts the vendor's also ends up here.
     message: Option<String>,
     windows: QuotaWindows,
 }
@@ -393,7 +427,7 @@ impl ProviderQuota {
             app: provider.app.as_str().to_string(),
             name: provider.name.clone(),
             kind: kind.as_str().to_string(),
-            subscription: kind.subscription().to_string(),
+            subscription: kind.default_subscription(),
             current: provider.is_current,
             valid: false,
             message: None,
@@ -405,6 +439,14 @@ impl ProviderQuota {
         self.valid = false;
         self.message = Some(message);
         self.windows = QuotaWindows::default();
+    }
+
+    /// Append a note to `message`, keeping whatever is already there.
+    fn push_note(&mut self, note: String) {
+        self.message = Some(match self.message.take() {
+            Some(existing) => format!("{existing}; {note}"),
+            None => note,
+        });
     }
 
     fn apply_snapshot(&mut self, snapshot: &BalanceSnapshot, now: DateTime<Utc>) {
@@ -502,7 +544,7 @@ fn print_report(report: &QuotaReport, pretty: bool) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use cc_balance_overlay::ccswitch::AppType;
-    use cc_balance_overlay::usage::SecondaryBalance;
+    use cc_balance_overlay::usage::{SecondaryBalance, SubscriptionSource};
     use chrono::TimeZone;
     use serde_json::json;
 
@@ -527,6 +569,18 @@ mod tests {
             next_reset_in_secs: reset,
             secondary,
             main_is_weekly: weekly_only,
+            subscription: Subscription::UNKNOWN,
+        }
+    }
+
+    fn vendor(active: bool, tier: &str) -> Subscription {
+        Subscription::vendor_api(Some(active), Some(tier.to_string()))
+    }
+
+    fn declared(tier: Option<&str>, active: Option<bool>) -> DeclaredSubscription {
+        DeclaredSubscription {
+            tier: tier.map(str::to_string),
+            active,
         }
     }
 
@@ -708,12 +762,142 @@ mod tests {
         let quota = query_provider(&provider, Duration::from_secs(1));
         assert_eq!(quota.app, "agy");
         assert_eq!(quota.kind, "antigravity");
-        assert_eq!(quota.subscription, "google");
+        // Antigravity exposes no plan tier: unknown unless declared. The
+        // label is the vendor family the string field used to carry.
+        assert_eq!(quota.subscription, Subscription { label: Some("google".to_string()), ..Subscription::UNKNOWN });
         assert!(!quota.current);
         assert!(!quota.valid);
         assert_eq!(quota.message.as_deref(), Some(AGY_NOT_CURRENT_MESSAGE));
         assert_eq!(quota.windows, QuotaWindows::default());
         assert_eq!(exit_code_for(std::slice::from_ref(&quota)), EXIT_NO_SUCCESS);
+    }
+
+    #[test]
+    fn query_provider_reads_declared_subscription_from_usage_script_extra() {
+        // An Antigravity row whose usage_script declares the tier: nothing is
+        // queried for a non-current row, but the declaration still lands.
+        let provider = record(
+            "agy-old",
+            AppType::Agy,
+            json!({"usage_script": {"templateType": "official_subscription", "subscription": {"tier": "Pro"}}}),
+            "{}",
+            false,
+        );
+        let quota = query_provider(&provider, Duration::from_secs(1));
+        assert_eq!(
+            quota.subscription,
+            Subscription { label: Some("google".to_string()), active: Some(true), tier: Some("pro".to_string()), source: Some(SubscriptionSource::Declared) }
+        );
+        // The original message is kept; no conflict note without vendor facts.
+        assert_eq!(quota.message.as_deref(), Some(AGY_NOT_CURRENT_MESSAGE));
+    }
+
+    #[test]
+    fn query_provider_keeps_api_key_rows_unsubscribed_without_declaration() {
+        // No usage script → the row cannot be queried; the kind default
+        // (pay-as-you-go, no subscription) still applies.
+        let provider = record(
+            "codex-noscript",
+            AppType::Codex,
+            json!({}),
+            r#"{"auth":{"OPENAI_API_KEY":"k"}}"#,
+            false,
+        );
+        let quota = query_provider(&provider, Duration::from_secs(1));
+        assert_eq!(quota.kind, "api_key");
+        assert_eq!(quota.subscription, Subscription { label: Some("openai".to_string()), ..Subscription::NONE });
+        assert!(!quota.valid);
+    }
+
+    // ----- subscription resolution -----
+
+    #[test]
+    fn resolve_subscription_without_declaration_prefers_vendor_facts() {
+        // Vendor said nothing → kind default.
+        let (s, note) = resolve_subscription(&Subscription::UNKNOWN, &Subscription::UNKNOWN, None);
+        assert_eq!(s, Subscription::UNKNOWN);
+        assert_eq!(note, None);
+        let (s, _) = resolve_subscription(&Subscription::NONE, &Subscription::UNKNOWN, None);
+        assert_eq!(s, Subscription::NONE);
+        // Vendor facts replace the default wholesale.
+        let (s, note) = resolve_subscription(&Subscription::UNKNOWN, &vendor(true, "plus"), None);
+        assert_eq!(s, vendor(true, "plus"));
+        assert_eq!(note, None);
+        let (s, _) = resolve_subscription(&Subscription::NONE, &vendor(true, "plus"), None);
+        assert_eq!(s, vendor(true, "plus"));
+    }
+
+    #[test]
+    fn resolve_subscription_declaration_fills_unknown_values() {
+        // Nothing from the vendor (Antigravity, failed query): the
+        // declaration is the whole record and a bare tier implies active.
+        let (s, note) = resolve_subscription(&Subscription::UNKNOWN, &Subscription::UNKNOWN, Some(&declared(Some("pro"), None)));
+        assert_eq!(s, Subscription { label: None, active: Some(true), tier: Some("pro".to_string()), source: Some(SubscriptionSource::Declared) });
+        assert_eq!(note, None);
+        // Explicit "active": false is honoured.
+        let (s, _) = resolve_subscription(&Subscription::UNKNOWN, &Subscription::UNKNOWN, Some(&declared(Some("pro"), Some(false))));
+        assert_eq!(s, Subscription { label: None, active: Some(false), tier: Some("pro".to_string()), source: Some(SubscriptionSource::Declared) });
+        // Only an active flag, no tier.
+        let (s, _) = resolve_subscription(&Subscription::UNKNOWN, &Subscription::UNKNOWN, Some(&declared(None, Some(true))));
+        assert_eq!(s, Subscription { label: None, active: Some(true), tier: None, source: Some(SubscriptionSource::Declared) });
+        // A declaration also overrides the api_key kind default.
+        let (s, _) = resolve_subscription(&Subscription::NONE, &Subscription::UNKNOWN, Some(&declared(Some("team"), None)));
+        assert_eq!(s, Subscription { label: None, active: Some(true), tier: Some("team".to_string()), source: Some(SubscriptionSource::Declared) });
+    }
+
+    #[test]
+    fn resolve_subscription_always_carries_the_label_of_the_kind_default() {
+        // Whatever wins (vendor facts, declaration or default), the vendor
+        // family of the provider is kept and is never taken from a response.
+        let default = Subscription::UNKNOWN.with_label("google");
+        let (s, _) = resolve_subscription(&default, &Subscription::UNKNOWN, None);
+        assert_eq!(s.label.as_deref(), Some("google"));
+        let (s, _) = resolve_subscription(&default, &Subscription::UNKNOWN, Some(&declared(Some("pro"), None)));
+        assert_eq!(s.label.as_deref(), Some("google"));
+        assert_eq!(s.source, Some(SubscriptionSource::Declared));
+        let (s, _) = resolve_subscription(&default, &vendor(true, "plus"), None);
+        assert_eq!(s.label.as_deref(), Some("google"));
+        assert_eq!(s.tier.as_deref(), Some("plus"));
+    }
+
+    #[test]
+    fn resolve_subscription_vendor_wins_and_conflicts_are_noted() {
+        // Vendor plus vs declared pro: vendor kept, one sentence in the note,
+        // no provider identity involved.
+        let (s, note) = resolve_subscription(&Subscription::UNKNOWN, &vendor(true, "plus"), Some(&declared(Some("pro"), None)));
+        assert_eq!(s, vendor(true, "plus"));
+        assert_eq!(note.as_deref(), Some("declared tier pro differs from vendor tier plus"));
+        // Same tier → no note.
+        let (_, note) = resolve_subscription(&Subscription::UNKNOWN, &vendor(true, "plus"), Some(&declared(Some("Plus"), None)));
+        assert_eq!(note, None);
+        // Tier and active both differ → both sentences.
+        let (_, note) = resolve_subscription(&Subscription::UNKNOWN, &vendor(true, "plus"), Some(&declared(Some("pro"), Some(false))));
+        assert_eq!(
+            note.as_deref(),
+            Some("declared tier pro differs from vendor tier plus; declared active false differs from vendor active true")
+        );
+    }
+
+    #[test]
+    fn resolve_subscription_declaration_fills_gaps_in_vendor_facts() {
+        // token_plan shape: the vendor reports an active plan but no name.
+        let active_only = Subscription::vendor_api(Some(true), None);
+        let (s, note) = resolve_subscription(&Subscription::UNKNOWN, &active_only, Some(&declared(Some("max"), None)));
+        assert_eq!(s, Subscription { label: None, active: Some(true), tier: Some("max".to_string()), source: Some(SubscriptionSource::VendorApi) });
+        assert_eq!(note, None);
+        // Vendor inactive (MiniMax "coding plan inactive") beats a declared tier.
+        let inactive = Subscription::vendor_api(Some(false), None);
+        let (s, _) = resolve_subscription(&Subscription::UNKNOWN, &inactive, Some(&declared(Some("max"), None)));
+        assert_eq!(s, Subscription { label: None, active: Some(false), tier: Some("max".to_string()), source: Some(SubscriptionSource::VendorApi) });
+    }
+
+    #[test]
+    fn push_note_keeps_the_existing_message() {
+        let mut quota = ProviderQuota::base(&record("x", AppType::Agy, json!({}), "{}", false), ProviderKind::Antigravity);
+        quota.push_note("first".to_string());
+        assert_eq!(quota.message.as_deref(), Some("first"));
+        quota.push_note("second".to_string());
+        assert_eq!(quota.message.as_deref(), Some("first; second"));
     }
 
     // ----- snapshot → windows -----
@@ -807,6 +991,7 @@ mod tests {
             five_hour: Some(antigravity::AgWindow { remaining_percent: 73.4, reset_at: "2026-01-15T17:00:00Z".to_string() }),
             weekly: Some(antigravity::AgWindow { remaining_percent: 87.1, reset_at: "2026-01-22T12:00:00Z".to_string() }),
         });
+        ok.subscription = vendor(true, "plus").with_label("openai");
         let mut weekly_only = ProviderQuota::base(
             &record("provider-b", AppType::Agy, json!({}), "{}", true),
             ProviderKind::Antigravity,
@@ -815,6 +1000,12 @@ mod tests {
             five_hour: None,
             weekly: Some(antigravity::AgWindow { remaining_percent: 100.0, reset_at: "2026-01-26T05:52:53Z".to_string() }),
         });
+        weekly_only.subscription = Subscription {
+            label: Some("google".to_string()),
+            active: Some(true),
+            tier: Some("pro".to_string()),
+            source: Some(SubscriptionSource::Declared),
+        };
         let mut failed = ProviderQuota::base(
             &record("provider-c", AppType::Agy, json!({}), "{}", false),
             ProviderKind::Antigravity,
@@ -834,9 +1025,9 @@ mod tests {
             json_text,
             concat!(
                 r#"{"schema_version":1,"fetched_at":"2026-01-15T12:00:00Z","providers":["#,
-                r#"{"id":"provider-a","app":"codex","name":"Provider provider-a","kind":"chatgpt","subscription":"openai","current":true,"valid":true,"message":null,"windows":{"five_hour":{"remaining_percent":73.4,"reset_at":"2026-01-15T17:00:00Z"},"weekly":{"remaining_percent":87.1,"reset_at":"2026-01-22T12:00:00Z"}}},"#,
-                r#"{"id":"provider-b","app":"agy","name":"Provider provider-b","kind":"antigravity","subscription":"google","current":true,"valid":true,"message":null,"windows":{"five_hour":null,"weekly":{"remaining_percent":100.0,"reset_at":"2026-01-26T05:52:53Z"}}},"#,
-                r#"{"id":"provider-c","app":"agy","name":"Provider provider-c","kind":"antigravity","subscription":"google","current":false,"valid":false,"message":"agy 只能查当前登录账号","windows":{"five_hour":null,"weekly":null}}"#,
+                r#"{"id":"provider-a","app":"codex","name":"Provider provider-a","kind":"chatgpt","subscription":{"label":"openai","active":true,"tier":"plus","source":"vendor-api"},"current":true,"valid":true,"message":null,"windows":{"five_hour":{"remaining_percent":73.4,"reset_at":"2026-01-15T17:00:00Z"},"weekly":{"remaining_percent":87.1,"reset_at":"2026-01-22T12:00:00Z"}}},"#,
+                r#"{"id":"provider-b","app":"agy","name":"Provider provider-b","kind":"antigravity","subscription":{"label":"google","active":true,"tier":"pro","source":"declared"},"current":true,"valid":true,"message":null,"windows":{"five_hour":null,"weekly":{"remaining_percent":100.0,"reset_at":"2026-01-26T05:52:53Z"}}},"#,
+                r#"{"id":"provider-c","app":"agy","name":"Provider provider-c","kind":"antigravity","subscription":{"label":"google","active":null,"tier":null,"source":null},"current":false,"valid":false,"message":"agy 只能查当前登录账号","windows":{"five_hour":null,"weekly":null}}"#,
                 r#"]}"#
             )
         );
@@ -851,6 +1042,23 @@ mod tests {
         assert!(report["providers"][1]["windows"]["five_hour"].is_null());
         assert!(report["providers"][2]["windows"]["weekly"].is_null());
         assert_eq!(report["providers"][0]["message"], json!(null));
+        // subscription object: vendor-api, declared and all-null shapes, each
+        // with exactly label / active / tier / source in that order.
+        assert_eq!(report["providers"][0]["subscription"], json!({"label": "openai", "active": true, "tier": "plus", "source": "vendor-api"}));
+        assert_eq!(report["providers"][1]["subscription"], json!({"label": "google", "active": true, "tier": "pro", "source": "declared"}));
+        assert_eq!(report["providers"][2]["subscription"], json!({"label": "google", "active": null, "tier": null, "source": null}));
+        // `serde_json::Value` sorts object keys, so only the key *set* can be
+        // checked here; the on-the-wire order (label, active, tier, source)
+        // is pinned by serializes_report_with_fixed_field_order_and_null_windows.
+        for provider in report["providers"].as_array().unwrap() {
+            let mut keys: Vec<&str> = provider["subscription"].as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["active", "label", "source", "tier"]);
+            assert!(provider.get("vendor").is_none(), "no second key besides the subscription object");
+        }
+        // api_key default serialises as active=false with the rest null.
+        let api_key = ProviderQuota::base(&record("r", AppType::Codex, json!({}), "{}", false), ProviderKind::ApiKey);
+        assert_eq!(serde_json::to_value(&api_key.subscription).unwrap(), json!({"label": "openai", "active": false, "tier": null, "source": null}));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use rusqlite::{params_from_iter, Connection, OpenFlags};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use crate::usage::{TokenPlanProvider, UsageScript};
+use crate::usage::{Subscription, TokenPlanProvider, UsageScript};
 
 /// Locations of the CC Switch data files for the current user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,8 +100,11 @@ impl ProviderKind {
         }
     }
 
-    /// Value used in the `subscription` field of the JSON report.
-    pub fn subscription(self) -> &'static str {
+    /// Vendor family of the provider (`openai`, `google`, `zhipu`,
+    /// `minimax`, `unknown`): the `label` of the `subscription` object in
+    /// the JSON report, and the string that field carried before it became
+    /// an object.
+    pub fn subscription_label(self) -> &'static str {
         match self {
             ProviderKind::Chatgpt | ProviderKind::ApiKey => "openai",
             ProviderKind::Antigravity => "google",
@@ -109,6 +112,18 @@ impl ProviderKind {
             ProviderKind::MiniMax => "minimax",
             ProviderKind::Unknown => "unknown",
         }
+    }
+
+    /// Subscription facts implied by the kind alone, before any endpoint is
+    /// queried or declaration read: API-key relays are pay-as-you-go with no
+    /// subscription concept, every other kind starts out unknown. The vendor
+    /// family is always part of it.
+    pub fn default_subscription(self) -> Subscription {
+        let facts = match self {
+            ProviderKind::ApiKey => Subscription::NONE,
+            _ => Subscription::UNKNOWN,
+        };
+        facts.with_label(self.subscription_label())
     }
 
     /// Token-plan endpoint for the coding-plan kinds, `None` otherwise.
@@ -552,10 +567,28 @@ mod tests {
         ];
         for (kind, label, subscription) in cases {
             assert_eq!(kind.as_str(), label);
-            assert_eq!(kind.subscription(), subscription);
+            assert_eq!(kind.subscription_label(), subscription);
+            // The label is part of every kind default.
+            assert_eq!(kind.default_subscription().label.as_deref(), Some(subscription));
         }
         assert_eq!(ProviderKind::Zhipu.token_plan_provider(), Some(TokenPlanProvider::Zhipu));
         assert_eq!(ProviderKind::Chatgpt.token_plan_provider(), None);
+    }
+
+    #[test]
+    fn kind_subscription_defaults_are_none_for_api_key_and_unknown_otherwise() {
+        assert_eq!(
+            ProviderKind::ApiKey.default_subscription(),
+            Subscription::NONE.with_label("openai")
+        );
+        assert_eq!(ProviderKind::ApiKey.default_subscription().active, Some(false));
+        for kind in [ProviderKind::Chatgpt, ProviderKind::Antigravity, ProviderKind::Zhipu, ProviderKind::MiniMax, ProviderKind::Unknown] {
+            assert_eq!(
+                kind.default_subscription(),
+                Subscription::UNKNOWN.with_label(kind.subscription_label()),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
