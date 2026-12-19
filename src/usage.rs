@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -54,6 +54,11 @@ pub struct BalanceSnapshot {
     /// `true` when `remaining` itself describes the weekly window (no 5-hour
     /// window was reported), so consumers do not mislabel it as five-hour.
     pub main_is_weekly: bool,
+    /// Subscription facts the endpoint itself reported (`source` is always
+    /// `VendorApi` here, or everything `None` when it said nothing). Kind-level
+    /// defaults and user declarations are merged in later by
+    /// [`resolve_subscription`].
+    pub subscription: Subscription,
 }
 
 /// The weekly window rendered next to the 5-hour window. Convention across
@@ -77,8 +82,219 @@ impl BalanceSnapshot {
             next_reset_in_secs: None,
             secondary: None,
             main_is_weekly: false,
+            subscription: Subscription::UNKNOWN,
         }
     }
+}
+
+// ----- subscription (plan tier) -----
+
+/// Where the facts in a [`Subscription`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubscriptionSource {
+    /// Read from the vendor's usage endpoint (OpenAI `plan_type`, Zhipu
+    /// `level`, an active MiniMax coding-plan window, ...).
+    VendorApi,
+    /// Declared by the user in CC Switch (`usage_script.extra.subscription`).
+    Declared,
+}
+
+/// Whether a provider is on a subscription and which tier, as reported in
+/// the `subscription` field of the JSON report. Every field may be `None`
+/// (= unknown); consumers must gate on `active` and treat `None` as "not
+/// known", never as `false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Subscription {
+    /// Vendor family the provider belongs to (`"openai"`, `"google"`,
+    /// `"zhipu"`, `"minimax"`, `"unknown"`) — the string this field
+    /// carried before it became an object. Filled from the provider kind by
+    /// [`resolve_subscription`]; `None` only on values that never went
+    /// through it (endpoint facts, kind defaults in isolation).
+    pub label: Option<String>,
+    /// `Some(true)` / `Some(false)` when the subscription state is known.
+    pub active: Option<bool>,
+    /// Lower-case tier name (`"free"`, `"plus"`, `"pro"`, `"max"`, ...).
+    pub tier: Option<String>,
+    pub source: Option<SubscriptionSource>,
+}
+
+impl Subscription {
+    /// Nothing is known (Antigravity, failed queries, unknown kinds).
+    pub const UNKNOWN: Subscription = Subscription {
+        label: None,
+        active: None,
+        tier: None,
+        source: None,
+    };
+
+    /// No subscription concept at all: pay-as-you-go API-key relays.
+    pub const NONE: Subscription = Subscription {
+        label: None,
+        active: Some(false),
+        tier: None,
+        source: None,
+    };
+
+    /// Facts reported by the vendor's endpoint.
+    pub fn vendor_api(active: Option<bool>, tier: Option<String>) -> Self {
+        Subscription {
+            label: None,
+            active,
+            tier,
+            source: Some(SubscriptionSource::VendorApi),
+        }
+    }
+
+    /// The same facts, tagged with the vendor family of the provider.
+    pub fn with_label(mut self, label: &str) -> Self {
+        self.label = Some(label.to_string());
+        self
+    }
+
+    /// `true` when the vendor endpoint reported at least one fact.
+    pub fn has_vendor_facts(&self) -> bool {
+        self.source == Some(SubscriptionSource::VendorApi)
+            && (self.active.is_some() || self.tier.is_some())
+    }
+}
+
+/// Lower-case and trim a tier name; `None` when nothing is left.
+pub fn normalize_tier(raw: &str) -> Option<String> {
+    let tier = raw.trim().to_ascii_lowercase();
+    (!tier.is_empty()).then_some(tier)
+}
+
+/// `usage_script.extra.subscription` in CC Switch: `{"tier": "pro"}` with an
+/// optional `"active": false`. Lets the user pin the tier of providers whose
+/// endpoint does not reveal it (Antigravity) or override an unknown value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredSubscription {
+    pub tier: Option<String>,
+    pub active: Option<bool>,
+}
+
+impl DeclaredSubscription {
+    /// Read the declaration out of the unknown keys of a `usage_script`.
+    /// `None` when there is no `subscription` object, when it is not an
+    /// object, or when it carries neither a non-empty `tier` string nor an
+    /// `active` boolean.
+    pub fn from_extra(extra: &Value) -> Option<Self> {
+        let declared = extra.get("subscription")?.as_object()?;
+        let tier = declared
+            .get("tier")
+            .and_then(Value::as_str)
+            .and_then(normalize_tier);
+        let active = declared.get("active").and_then(Value::as_bool);
+        if tier.is_none() && active.is_none() {
+            return None;
+        }
+        Some(Self { tier, active })
+    }
+
+    /// `active` as the user meant it: an explicit `active` wins; a bare
+    /// `tier` declaration implies an active subscription (the optional
+    /// `"active": false` exists precisely to say "tier X, but expired").
+    fn implied_active(&self) -> Option<bool> {
+        self.active.or_else(|| self.tier.as_ref().map(|_| true))
+    }
+}
+
+/// Combine the three inputs to the reported `subscription`:
+///
+/// 1. `vendor_api` — facts read from the endpoint — win field by field.
+/// 2. `declared` fills whatever the endpoint left unknown (and replaces
+///    `default` entirely when the endpoint said nothing).
+/// 3. `default` is what the provider kind alone implies (`Subscription::NONE`
+///    for API-key relays, `Subscription::UNKNOWN` otherwise) and supplies the
+///    `label`, which is always carried over.
+///
+/// When both the vendor and the declaration state a tier (or an active
+/// flag) and they disagree, the vendor value is kept and a sentence of the
+/// form `declared tier X differs from vendor tier Y` is returned to be
+/// appended to the provider's `message`. Neither the declaration nor the
+/// note ever contains a provider name or id.
+pub fn resolve_subscription(
+    default: &Subscription,
+    vendor_api: &Subscription,
+    declared: Option<&DeclaredSubscription>,
+) -> (Subscription, Option<String>) {
+    // The vendor family is a property of the provider, never of a response
+    // or a declaration: it always comes from the kind default.
+    let label = default.label.clone();
+
+    if !vendor_api.has_vendor_facts() {
+        // Nothing from the endpoint: the declaration is the whole record
+        // (a bare tier implies an active subscription), else the kind
+        // default stands.
+        let merged = match declared {
+            Some(declared) => Subscription {
+                label,
+                active: declared.implied_active(),
+                tier: declared.tier.as_deref().and_then(normalize_tier),
+                source: Some(SubscriptionSource::Declared),
+            },
+            None => default.clone(),
+        };
+        return (merged, None);
+    }
+
+    // Vendor facts exist: keep them, let the declaration fill the gaps and
+    // note down where it contradicts them. Tier names are compared after
+    // normalisation so a hand-built `DeclaredSubscription` with odd casing
+    // does not produce a spurious conflict note.
+    let mut merged = vendor_api.clone();
+    let mut notes = Vec::new();
+    if let Some(declared) = declared {
+        let declared_tier = declared.tier.as_deref().and_then(normalize_tier);
+        if merged.tier.is_none() {
+            merged.tier = declared_tier.clone();
+        }
+        if merged.active.is_none() {
+            merged.active = declared.implied_active();
+        }
+        if let (Some(declared_tier), Some(vendor_tier)) =
+            (declared_tier.as_deref(), vendor_api.tier.as_deref().and_then(normalize_tier))
+        {
+            if declared_tier != vendor_tier {
+                notes.push(format!(
+                    "declared tier {declared_tier} differs from vendor tier {vendor_tier}"
+                ));
+            }
+        }
+        if let (Some(declared_active), Some(vendor_active)) = (declared.active, vendor_api.active) {
+            if declared_active != vendor_active {
+                notes.push(format!(
+                    "declared active {declared_active} differs from vendor active {vendor_active}"
+                ));
+            }
+        }
+    }
+    merged.label = label;
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    (merged, note)
+}
+
+/// Subscription facts from the top-level `plan_type` of a
+/// `chatgpt.com/backend-api/wham/usage` response. Observed values (already
+/// lower case): `free`, `go`, `plus`, `pro`, `team`, `business`, `edu`,
+/// `enterprise`. The `free` plan is reported as `active: false`; every
+/// other plan as `active: true`. Any other string is lower-cased and passed
+/// through; a missing, empty or non-string `plan_type` leaves the
+/// subscription unknown.
+///
+/// The response also carries `user_id`, `account_id` and `email`; this
+/// function reads `plan_type` only and nothing else from it is ever kept.
+pub fn subscription_from_wham_plan_type(body: &Value) -> Subscription {
+    let Some(tier) = body
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .and_then(normalize_tier)
+    else {
+        return Subscription::UNKNOWN;
+    };
+    let active = tier != "free";
+    Subscription::vendor_api(Some(active), Some(tier))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,8 +715,12 @@ pub fn parse_wham_usage_response(body: &Value) -> BalanceSnapshot {
     let (five_hour, weekly) = classify_windows(primary, secondary);
 
     // Main = 5-hour window when present; weekly becomes the secondary.
+    let subscription = subscription_from_wham_plan_type(body);
     let Some(window) = five_hour.clone().or_else(|| weekly.clone()) else {
-        return BalanceSnapshot::unknown("no rate-limit windows present");
+        let mut snapshot = BalanceSnapshot::unknown("no rate-limit windows present");
+        // The plan tier is known even when no window parsed.
+        snapshot.subscription = subscription;
+        return snapshot;
     };
     let secondary_window = if window.window_kind() == WindowKind::FiveHour {
         weekly
@@ -531,6 +751,7 @@ pub fn parse_wham_usage_response(body: &Value) -> BalanceSnapshot {
             next_reset_in_secs: w.reset_seconds(),
         }),
         main_is_weekly: window.window_kind() == WindowKind::Weekly,
+        subscription,
     }
 }
 
@@ -739,6 +960,8 @@ fn parse_minimax_response(body: &Value) -> BalanceSnapshot {
             next_reset_in_secs: None,
             secondary: None,
             main_is_weekly: false,
+            // The endpoint answered, but reports no active plan window.
+            subscription: Subscription::vendor_api(Some(false), None),
         };
     }
     let remaining_percent = general
@@ -777,6 +1000,8 @@ fn parse_minimax_response(body: &Value) -> BalanceSnapshot {
         next_reset_in_secs,
         secondary,
         main_is_weekly: false,
+        // The coding-plan endpoint reports windows but no plan name.
+        subscription: Subscription::vendor_api(Some(true), None),
     }
 }
 
@@ -792,6 +1017,9 @@ fn parse_f64_loose(v: &Value) -> Option<f64> {
 ///   * `unit: 3` → 5-hour rolling window, `unit: 6` → weekly window
 ///   * `percentage` is *used* percent → remaining = 100 − percentage
 ///   * `nextResetTime` is an absolute unix-ms timestamp
+///
+/// `data.level` (observed: `"max"`, `"pro"`) names the coding-plan tier
+/// and becomes `subscription.tier`.
 ///
 /// We prefer the 5-hour window (the binding constraint for coding usage)
 /// and fall back to weekly, consistent with the MiniMax parser.
@@ -876,6 +1104,12 @@ fn parse_zhipu_response(body: &Value) -> BalanceSnapshot {
         next_reset_in_secs,
         secondary,
         main_is_weekly: !main_is_five_hour,
+        // An answered quota query means an active coding plan; `data.level`
+        // names the tier when present.
+        subscription: Subscription::vendor_api(
+            Some(true),
+            body.pointer("/data/level").and_then(Value::as_str).and_then(normalize_tier),
+        ),
     }
 }
 
@@ -921,6 +1155,9 @@ pub fn extract_balance(value: &Value) -> BalanceSnapshot {
         next_reset_in_secs: None,
         secondary: None,
         main_is_weekly: false,
+        // Generic `/v1/usage` endpoints say nothing about subscriptions;
+        // the api_key kind default is applied by `resolve_subscription`.
+        subscription: Subscription::UNKNOWN,
     }
 }
 
@@ -1559,4 +1796,287 @@ mod tests {
             let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &body);
             assert!(!snap.main_is_weekly);
         }
+
+    // ----- subscription: wham/usage plan_type -----
+
+    #[test]
+    fn wham_plan_type_maps_to_tier_and_active() {
+        // Every documented plan_type: lower-cased, active unless free.
+        let cases = [
+            ("free", false),
+            ("go", true),
+            ("plus", true),
+            ("pro", true),
+            ("team", true),
+            ("business", true),
+            ("edu", true),
+            ("enterprise", true),
+        ];
+        for (plan_type, active) in cases {
+            let sub = subscription_from_wham_plan_type(&json!({"plan_type": plan_type}));
+            assert_eq!(
+                sub,
+                Subscription::vendor_api(Some(active), Some(plan_type.to_string())),
+                "plan_type {plan_type}"
+            );
+            assert_eq!(sub.source, Some(SubscriptionSource::VendorApi));
+        }
+        // Case and surrounding whitespace are normalised; unknown names pass
+        // through lower-cased.
+        let sub = subscription_from_wham_plan_type(&json!({"plan_type": "Pro"}));
+        assert_eq!(sub, Subscription::vendor_api(Some(true), Some("pro".to_string())));
+        let sub = subscription_from_wham_plan_type(&json!({"plan_type": " Plus "}));
+        assert_eq!(sub, Subscription::vendor_api(Some(true), Some("plus".to_string())));
+        let sub = subscription_from_wham_plan_type(&json!({"plan_type": "FREE"}));
+        assert_eq!(sub.active, Some(false));
+        assert_eq!(sub.tier.as_deref(), Some("free"));
+        let sub = subscription_from_wham_plan_type(&json!({"plan_type": "someNewPlan"}));
+        assert_eq!(sub, Subscription::vendor_api(Some(true), Some("somenewplan".to_string())));
+    }
+
+    #[test]
+    fn wham_plan_type_missing_or_malformed_leaves_subscription_unknown() {
+        // Old responses without plan_type → all null.
+        for body in [
+            json!({"rate_limit": {}}),
+            json!({"plan_type": null}),
+            json!({"plan_type": ""}),
+            json!({"plan_type": "   "}),
+            json!({"plan_type": 42}),
+            json!({"plan_type": ["plus"]}),
+            json!({"plan_type": {"name": "plus"}}),
+        ] {
+            let sub = subscription_from_wham_plan_type(&body);
+            assert_eq!(sub, Subscription::UNKNOWN, "{body}");
+            assert!(!sub.has_vendor_facts());
+        }
+    }
+
+    #[test]
+    fn wham_parser_carries_plan_type_with_and_without_windows() {
+        let now = chrono::Utc::now().timestamp();
+        let with_windows = json!({
+            "plan_type": "plus",
+            "rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_at": now + 18000}}
+        });
+        let snap = parse_wham_usage_response(&with_windows);
+        assert!(snap.valid);
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(true), Some("plus".to_string())));
+
+        // No windows: valid stays false (unchanged semantics) but the tier is
+        // still reported because the endpoint did say it.
+        let no_windows = json!({"plan_type": "free", "rate_limit": {"primary_window": null}});
+        let snap = parse_wham_usage_response(&no_windows);
+        assert!(!snap.valid);
+        assert_eq!(snap.message.as_deref(), Some("no rate-limit windows present"));
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(false), Some("free".to_string())));
+
+        // Old response without plan_type → unknown even when windows parse.
+        let legacy = json!({"rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_at": now + 18000}}});
+        let snap = parse_wham_usage_response(&legacy);
+        assert!(snap.valid);
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+    }
+
+    #[test]
+    fn wham_parser_reads_plan_type_only_and_drops_identity_fields() {
+        // The real response carries user_id / account_id / email next to
+        // plan_type; only plan_type may influence the snapshot.
+        let now = chrono::Utc::now().timestamp();
+        let body = json!({
+            "user_id": "user-abc",
+            "account_id": "acct-xyz",
+            "email": "someone@example.test",
+            "plan_type": "pro",
+            "rate_limit": {"primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_at": now + 18000}}
+        });
+        let snap = parse_wham_usage_response(&body);
+        let serialized = serde_json::to_string(&snap.subscription).unwrap();
+        assert_eq!(serialized, r#"{"label":null,"active":true,"tier":"pro","source":"vendor-api"}"#);
+        assert!(!serialized.contains("user-abc"));
+        assert!(!serialized.contains("acct-xyz"));
+        assert!(!serialized.contains("example.test"));
+    }
+
+    // ----- subscription: token_plan -----
+
+    #[test]
+    fn minimax_active_window_is_an_active_subscription_without_a_tier() {
+        // The coding_plan/remains response has no plan-name field.
+        let body = json!({
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+            "model_remains": [{
+                "model_name": "general",
+                "current_interval_status": 1,
+                "current_interval_remaining_percent": 84.0
+            }]
+        });
+        let snap = parse_token_plan_response(TokenPlanProvider::MiniMax, &body);
+        assert!(snap.valid);
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(true), None));
+    }
+
+    #[test]
+    fn minimax_inactive_window_reports_an_inactive_subscription() {
+        let body = json!({
+            "model_remains": [{"model_name": "general", "current_interval_status": 0, "current_interval_remaining_percent": 0.0}]
+        });
+        let snap = parse_token_plan_response(TokenPlanProvider::MiniMax, &body);
+        assert!(!snap.valid);
+        assert_eq!(snap.message.as_deref(), Some("coding plan inactive"));
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(false), None));
+    }
+
+    #[test]
+    fn token_plan_unexpected_shapes_leave_subscription_unknown() {
+        // Missing model_remains / no general model / zhipu business error:
+        // the endpoint did not describe a plan, so nothing is claimed.
+        let snap = parse_token_plan_response(TokenPlanProvider::MiniMax, &json!({"base_resp": {"status_code": 0}}));
+        assert!(!snap.valid);
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+        let snap = parse_token_plan_response(
+            TokenPlanProvider::MiniMax,
+            &json!({"model_remains": [{"model_name": "video", "current_interval_status": 1}]}),
+        );
+        assert!(!snap.valid);
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+        let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &json!({"success": false, "msg": "no plan"}));
+        assert!(!snap.valid);
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+        let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &json!({"data": {"limits": []}}));
+        assert!(!snap.valid);
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+    }
+
+    #[test]
+    fn zhipu_level_becomes_the_tier() {
+        // data.level observed in the wild: "max" (and "pro" in cc-switch
+        // fixtures); lower-cased into subscription.tier.
+        let body = json!({
+            "code": 200,
+            "success": true,
+            "data": {
+                "level": "max",
+                "limits": [
+                    {"type": "CREDIT_LIMIT", "unit": 3, "percentage": 1.0, "nextResetTime": 1_800_000_000_000i64},
+                    {"type": "CREDIT_LIMIT", "unit": 6, "percentage": 2.0, "nextResetTime": 1_900_000_000_000i64}
+                ]
+            }
+        });
+        let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &body);
+        assert!(snap.valid);
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(true), Some("max".to_string())));
+
+        // Uppercase level is normalised.
+        let body = json!({"data": {"level": "PRO", "limits": [{"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10.0}]}});
+        let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &body);
+        assert_eq!(snap.subscription.tier.as_deref(), Some("pro"));
+
+        // No level → active plan, tier unknown.
+        let body = json!({"data": {"limits": [{"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10.0}]}});
+        let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &body);
+        assert!(snap.valid);
+        assert_eq!(snap.subscription, Subscription::vendor_api(Some(true), None));
+
+        // Empty / non-string level is ignored rather than reported.
+        for level in [json!(""), json!(null), json!(3)] {
+            let body = json!({"data": {"level": level, "limits": [{"type": "TOKENS_LIMIT", "unit": 3, "percentage": 10.0}]}});
+            let snap = parse_token_plan_response(TokenPlanProvider::Zhipu, &body);
+            assert_eq!(snap.subscription.tier, None, "{level}");
+        }
+    }
+
+    #[test]
+    fn generic_usage_endpoints_claim_nothing_about_subscriptions() {
+        let snap = extract_balance(&json!({"remaining": "12.5", "unit": "CNY"}));
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+        // Balance errors (HTTP or business) also stay unknown.
+        let snap = BalanceSnapshot::unknown("balance endpoint returned 500 Internal Server Error");
+        assert_eq!(snap.subscription, Subscription::UNKNOWN);
+    }
+
+    // ----- subscription: declarations in usage_script.extra -----
+
+    #[test]
+    fn declared_subscription_is_read_from_usage_script_extra() {
+        // Extra keys of a usage_script land in `extra` via serde flatten.
+        let script: UsageScript = serde_json::from_value(json!({
+            "enabled": false,
+            "templateType": "official_subscription",
+            "subscription": {"tier": "Pro"}
+        }))
+        .unwrap();
+        assert_eq!(
+            DeclaredSubscription::from_extra(&script.extra),
+            Some(DeclaredSubscription { tier: Some("pro".to_string()), active: None })
+        );
+        assert_eq!(
+            DeclaredSubscription::from_extra(&json!({"subscription": {"tier": "ultra", "active": false}})),
+            Some(DeclaredSubscription { tier: Some("ultra".to_string()), active: Some(false) })
+        );
+        assert_eq!(
+            DeclaredSubscription::from_extra(&json!({"subscription": {"active": true}})),
+            Some(DeclaredSubscription { tier: None, active: Some(true) })
+        );
+        // Known keys are not part of extra.
+        let plain: UsageScript = serde_json::from_value(json!({"enabled": true, "timeout": 5, "code": "x"})).unwrap();
+        assert_eq!(DeclaredSubscription::from_extra(&plain.extra), None);
+    }
+
+    #[test]
+    fn malformed_declarations_are_ignored() {
+        for extra in [
+            json!({}),
+            json!({"subscription": null}),
+            json!({"subscription": "pro"}),
+            json!({"subscription": ["pro"]}),
+            json!({"subscription": {}}),
+            json!({"subscription": {"tier": ""}}),
+            json!({"subscription": {"tier": "   "}}),
+            json!({"subscription": {"tier": 3}}),
+            json!({"subscription": {"tier": null, "active": "false"}}),
+            json!({"subscription": {"active": 1}}),
+            json!({"plan": {"tier": "pro"}}),
+        ] {
+            assert_eq!(DeclaredSubscription::from_extra(&extra), None, "{extra}");
+        }
+        // A wrong tier type does not throw away a valid active flag.
+        assert_eq!(
+            DeclaredSubscription::from_extra(&json!({"subscription": {"tier": 3, "active": false}})),
+            Some(DeclaredSubscription { tier: None, active: Some(false) })
+        );
+    }
+
+    #[test]
+    fn normalize_tier_lowercases_and_trims() {
+        assert_eq!(normalize_tier("Plus"), Some("plus".to_string()));
+        assert_eq!(normalize_tier("  AI Pro "), Some("ai pro".to_string()));
+        assert_eq!(normalize_tier(""), None);
+        assert_eq!(normalize_tier("\t\n"), None);
+    }
+
+    #[test]
+    fn subscription_constants_and_helpers() {
+        assert!(!Subscription::UNKNOWN.has_vendor_facts());
+        assert!(!Subscription::NONE.has_vendor_facts());
+        assert!(!Subscription::vendor_api(None, None).has_vendor_facts());
+        assert!(Subscription::vendor_api(Some(false), None).has_vendor_facts());
+        assert!(Subscription::vendor_api(None, Some("x".to_string())).has_vendor_facts());
+        assert_eq!(
+            serde_json::to_string(&Subscription::UNKNOWN).unwrap(),
+            r#"{"label":null,"active":null,"tier":null,"source":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Subscription::NONE).unwrap(),
+            r#"{"label":null,"active":false,"tier":null,"source":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Subscription::vendor_api(Some(true), Some("pro".to_string()))).unwrap(),
+            r#"{"label":null,"active":true,"tier":"pro","source":"vendor-api"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Subscription::UNKNOWN.with_label("google")).unwrap(),
+            r#"{"label":"google","active":null,"tier":null,"source":null}"#
+        );
+    }
 }
